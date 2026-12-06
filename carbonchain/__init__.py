@@ -13,6 +13,13 @@
 from .model import Label, GrantKind, Piece, AttestedBlock
 from .blocks import BlockStore, BlockTampered
 from .station import StationFlight, SegmentBasis, CollectionStation
+from .calibration import (
+    Acceptance,
+    BenchLab,
+    ExperimentSpec,
+    InstrumentCalibration,
+    Precision,
+)
 from .authority import (
     Certifier,
     Deferral,
@@ -32,6 +39,11 @@ __all__ = [
     "StationFlight",
     "SegmentBasis",
     "CollectionStation",
+    "Acceptance",
+    "BenchLab",
+    "ExperimentSpec",
+    "InstrumentCalibration",
+    "Precision",
     "Certifier",
     "Deferral",
     "Issuance",

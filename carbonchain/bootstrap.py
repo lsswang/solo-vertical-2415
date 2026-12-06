@@ -177,3 +177,136 @@ def build_disclosure_demo(store_dir: str) -> dict:
     ]
     registry.save(os.path.join(store_dir, "registry.json"))
     return {"p_a": p_a.piece_id, "p_b": p_b.piece_id}
+
+
+# ---------------------------------------------------------------- 刻度台场景
+CAL_FLIGHT = "CAL-7788"
+CAL_COORD_APPROVED_AT = "2026-09-28"
+CAL_WITNESS_EFFECTIVE = "2026-09-28"
+D_CLASS = "2026-10-05"          # 本班上课日
+D_NEXT = "2026-10-12"           # 下节开放实验日
+CAL_BENCH = "BENCH-A"
+CAL_BATCH = "BATCH-101"
+
+# 默认来源：两段见证之间有一段无见证空隙 50-60，用于区分宽量程与精校。
+CAL_SEGMENT_A = (0, 50)
+CAL_SEGMENT_B = (60, 100)
+CAL_NARROW_SEGMENT = (0, 50)    # 合法但覆盖更窄的版本
+
+
+def build_calibration_demo(store_dir: str) -> dict:
+    """刻度台场景：合成航程作参照标尺，校台标定、课堂验收与开放实验。
+
+    默认来源在共认坐标上留出一段无见证空隙（50-60）：宽量程可跨空隙覆盖
+    外包络 0-100，精校只能落在连续见证段 0-50。校台自 ``D_NEXT`` 前一天
+    起停用，故全部需要的证必须在本班当节签出。
+    """
+    os.makedirs(store_dir, exist_ok=True)
+    store = BlockStore.create(store_dir, max_pieces_per_block=2)
+
+    registry = Registry(
+        airports={
+            AIRPORT: AirportConfig(
+                airport_id=AIRPORT, disclosure_grain="station-level",
+                org_merge_approved_at="2025-12-15",
+                periods=[ReportingPeriod("P-2026Q4", "2026-10-01",
+                                         "2026-12-31")])
+        },
+        contracts=[MergerContract(
+            contract_id="MC-CAL", flight=CAL_FLIGHT,
+            parties=(CARRIER_A, CARRIER_B), auth_from="2026-09-01")],
+        grants=[
+            Grant(grant_id="G-A-WIT-CAL", reporter=CARRIER_A,
+                  kind=GrantKind.WITNESS, valid_from=CAL_WITNESS_EFFECTIVE,
+                  valid_to=None, coordinate_set_id=CSET),
+            Grant(grant_id="G-B-WIT-CAL", reporter=CARRIER_B,
+                  kind=GrantKind.WITNESS, valid_from=CAL_WITNESS_EFFECTIVE,
+                  valid_to=None, coordinate_set_id=CSET),
+        ],
+        coordinate_sets={
+            CSET: CoordinateSet(coordinate_set_id=CSET, flight=CAL_FLIGHT,
+                                parties=(CARRIER_A, CARRIER_B),
+                                approved_at=CAL_COORD_APPROVED_AT)},
+        trustee=TrusteeSeat(trustee_id=TRUSTEE),
+        witnesses=_cal_witnesses(CAL_SEGMENT_A, CAL_SEGMENT_B),
+    )
+    registry.save(os.path.join(store_dir, "registry.json"))
+    return {"flight": CAL_FLIGHT, "bench": CAL_BENCH, "batch": CAL_BATCH}
+
+
+def _cal_witnesses(seg_a: tuple[int, int],
+                   seg_b: tuple[int, int]) -> list[WitnessRecord]:
+    return [
+        WitnessRecord(witness_id="WIT-CAL-A", flight=CAL_FLIGHT,
+                      reporter=CARRIER_A, segment=SEGMENT, start_km=seg_a[0],
+                      end_km=seg_a[1], coordinate_set_id=CSET,
+                      signature="wit-cal-A",
+                      effective_from=CAL_WITNESS_EFFECTIVE),
+        WitnessRecord(witness_id="WIT-CAL-B", flight=CAL_FLIGHT,
+                      reporter=CARRIER_B, segment=SEGMENT, start_km=seg_b[0],
+                      end_km=seg_b[1], coordinate_set_id=CSET,
+                      signature="wit-cal-B",
+                      effective_from=CAL_WITNESS_EFFECTIVE),
+    ]
+
+
+def set_calibration_source(store_dir: str, seg_a: tuple[int, int],
+                           seg_b: tuple[int, int]) -> dict:
+    """换来源：改写登记见证覆盖（仍由双方见证、坐标已核准，故合法）。
+
+    用于"保持校台不变、把来源换成合法但更窄版本"的可观察对照。
+    """
+    path = os.path.join(store_dir, "registry.json")
+    registry = Registry.load(path)
+    registry.witnesses = _cal_witnesses(seg_a, seg_b)
+    registry.save(path)
+    return {"segment_a": seg_a, "segment_b": seg_b}
+
+
+def setup_calibration_lab(store_dir: str, *, temperature_c: float = 2.0,
+                          resolution_km: float = 0.10,
+                          decommissioned_from: str = "2026-10-06"
+                          ) -> "BenchLab":
+    """在造好的场景上登记仪器批次、读数与校台条件。"""
+    from .calibration import (Bench, BenchLab, InstrumentBatch,
+                              InstrumentReadings)
+
+    lab = BenchLab(store_dir)
+    lab.register_batch(InstrumentBatch(
+        batch_id=CAL_BATCH, instruments=("INSTR-1", "INSTR-2", "INSTR-3")))
+    lab.register_readings(InstrumentReadings(
+        batch_id=CAL_BATCH, zero_error_km=0.02, repeatability_km=0.03))
+    lab.register_bench(Bench(
+        bench_id=CAL_BENCH, span_capacity_km=100, temperature_c=temperature_c,
+        resolution_km=resolution_km, decommissioned_from=decommissioned_from))
+    return lab
+
+
+def calibration_experiments() -> dict:
+    """本班与下节两个开放实验的验收条件。
+
+    - ``class_short_mid``：本班只读中间一小段，任一种证都可（allowed 两者）。
+    - ``open_wide_span``：下节需要超出短段量程，只认宽量程证。
+    - ``open_fine_short``：下节必须有短段精校等级，只认精校证。
+
+    精度要求对着基线条件（温差 2°C、分辨率 0.10）设定：本班要求 0.50，
+    两种证的保守上界（精校 0.22 / 宽量程 0.47）都在其内；下节宽量程实验
+    要求 0.60（宽量程 0.47 合格），精校实验要求 0.30（精校 0.22 合格）。
+    """
+    from .calibration import ExperimentSpec, Precision
+
+    return {
+        "class_short_mid": ExperimentSpec(
+            name="class_short_mid", start_km=20, end_km=30,
+            required_accuracy_km=0.50, needs_beyond_short_span=False,
+            requires_fine=False,
+            allowed_kinds=(Precision.FINE, Precision.WIDE)),
+        "open_wide_span": ExperimentSpec(
+            name="open_wide_span", start_km=0, end_km=100,
+            required_accuracy_km=0.60, needs_beyond_short_span=True,
+            requires_fine=False, allowed_kinds=(Precision.WIDE,)),
+        "open_fine_short": ExperimentSpec(
+            name="open_fine_short", start_km=10, end_km=40,
+            required_accuracy_km=0.30, needs_beyond_short_span=False,
+            requires_fine=True, allowed_kinds=(Precision.FINE,)),
+    }
